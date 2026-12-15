@@ -1,0 +1,1 @@
+"""OpenDocGen FastAPI backend."""
