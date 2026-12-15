@@ -32,3 +32,13 @@ The root `render.yaml` and `Dockerfile` configure a single web service that buil
 4. Wait for the deploy to become live, then open its `onrender.com` URL. The `/api/health` endpoint is used for health checks.
 
 The Render service may sleep while idle on its free plan. Uploaded documents and generated PDFs are processed in memory; do not commit private documents or credentials to this public repository.
+
+## Temporary no-account deploy to Vercel
+
+Vercel's temporary deployment flow can publish the FastAPI app and frontend without signing in or adding billing information. From the repository root, run:
+
+```powershell
+npx vercel@latest deploy --temporary
+```
+
+The CLI prints a temporary URL and a claim URL. Claim the project with a free Vercel account if you want to keep it. Temporary deployments can expire; see Vercel's [deploy-without-logging-in guide](https://vercel.com/docs/deployments/deploy-without-logging-in).
