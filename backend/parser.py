@@ -87,13 +87,19 @@ def _xml_field_token(instruction):
     return None
 
 
-def _paragraph_text(paragraph):
+def _paragraph_text(paragraph, diagnostics=None):
     """Read visible paragraph text while replacing native Word fields by their codes."""
     pieces = []
     field_stack = []
 
     def visit(node):
         tag = node.tag
+        if tag == qn("w:del"):
+            if diagnostics is not None:
+                diagnostics.append(
+                    {"severity": "warning", "message": "Deleted tracked-change text was ignored."}
+                )
+            return
         if tag == qn("w:fldSimple"):
             token = _xml_field_token(node.get(qn("w:instr"), ""))
             if token:
@@ -115,6 +121,8 @@ def _paragraph_text(paragraph):
         if tag == qn("w:instrText"):
             if field_stack:
                 field_stack[-1].append(node.text or "")
+            return
+        if tag == qn("w:delText"):
             return
         if tag == qn("w:t"):
             if not field_stack:
@@ -293,6 +301,11 @@ def _tokenize(text):
         yield "text", text[cursor:]
 
 
+def _paragraph_cell_id(paragraph):
+    parent = paragraph._parent
+    return id(parent._tc) if hasattr(parent, "_tc") else None
+
+
 class CongaParser:
     def __init__(self, docx_bytes):
         try:
@@ -312,9 +325,10 @@ class CongaParser:
             yield from _walk_paragraphs(_iter_blocks(part))
 
     def _analyze_paragraphs(self, paragraphs):
+        self._diagnose_merge_delimiters(paragraphs)
         loop_stack = []
         for paragraph in paragraphs:
-            text = _paragraph_text(paragraph)
+            text = _paragraph_text(paragraph, self.diagnostics)
             for kind, token in _tokenize(text):
                 if kind == "text":
                     continue
@@ -412,6 +426,48 @@ class CongaParser:
         for open_loop in loop_stack:
             self.diagnostics.append(
                 {"severity": "warning", "message": f"TableStart:{open_loop['dataset']} has no matching TableEnd."}
+            )
+
+    def _diagnose_merge_delimiters(self, paragraphs):
+        open_tag = None
+        for paragraph_index, paragraph in enumerate(paragraphs):
+            text = _paragraph_text(paragraph)
+            cell_id = _paragraph_cell_id(paragraph)
+            for match in re.finditer(r"\{\{|\}\}", text):
+                delimiter = match.group()
+                if delimiter == "{{":
+                    if open_tag is not None:
+                        self.diagnostics.append(
+                            {
+                                "severity": "warning",
+                                "message": "Unclosed '{{' merge tag before the next opening delimiter.",
+                            }
+                        )
+                    open_tag = (paragraph_index, cell_id)
+                elif open_tag is None:
+                    self.diagnostics.append(
+                        {"severity": "warning", "message": "Unmatched '}}' merge-tag delimiter."}
+                    )
+                else:
+                    start_paragraph, start_cell = open_tag
+                    if start_cell is not None and cell_id is not None and start_cell != cell_id:
+                        self.diagnostics.append(
+                            {
+                                "severity": "warning",
+                                "message": "A merge tag opens in one table cell and closes in another; tags cannot span cells.",
+                            }
+                        )
+                    elif start_paragraph != paragraph_index:
+                        self.diagnostics.append(
+                            {
+                                "severity": "warning",
+                                "message": "A merge tag spans multiple paragraphs and cannot be normalized.",
+                            }
+                        )
+                    open_tag = None
+        if open_tag is not None:
+            self.diagnostics.append(
+                {"severity": "warning", "message": "Unclosed '{{' merge-tag delimiter."}
             )
 
     def _schema_and_data(self):
@@ -585,9 +641,98 @@ class CongaParser:
         style_attribute = f' style="{"; ".join(declarations)}"' if declarations else ""
         return f'<p class="{style}"{style_attribute}>{content}</p>'
 
+    def _if_condition(self, expression, loop_stack):
+        parsed = _parse_if(expression)
+        if parsed:
+            return self._resolve_condition(parsed["condition"], loop_stack)
+        matching_condition = next(
+            (item for item in self.conditions if item["source"] == expression and item["condition"]),
+            None,
+        )
+        if matching_condition:
+            return self._resolve_condition(matching_condition["condition"], loop_stack)
+        return None
+
+    def _row_gate(self, row, loop_stack):
+        for cell in row.cells:
+            for block in _iter_blocks(cell):
+                if not isinstance(block, Paragraph):
+                    continue
+                for kind, token in _tokenize(_paragraph_text(block)):
+                    if kind != "if":
+                        continue
+                    expression = token[1:-1].strip()[2:].strip()
+                    branches = _if_branches(expression)
+                    if not branches:
+                        continue
+                    condition = self._if_condition(expression, loop_stack)
+                    if condition is None:
+                        continue
+                    then_text, else_text = branches[1:]
+                    if not then_text.strip() and else_text.strip():
+                        return f"not ({condition})"
+                    if then_text.strip() and not else_text.strip():
+                        return condition
+        return None
+
+    def _text_visibility(self, text, loop_stack):
+        conditions = []
+        for kind, token in _tokenize(text):
+            if kind == "text":
+                if token.strip():
+                    return "true"
+                continue
+            if kind == "if":
+                expression = token[1:-1].strip()[2:].strip()
+                branches = _if_branches(expression)
+                condition = self._if_condition(expression, loop_stack)
+                if not branches or condition is None:
+                    return "true"
+                then_visible = self._text_visibility(branches[1], loop_stack)
+                else_visible = self._text_visibility(branches[2], loop_stack)
+                conditions.append(
+                    f"(({condition}) and ({then_visible}) or not ({condition}) and ({else_visible}))"
+                )
+                continue
+
+            expression = token[2:-2].strip()
+            loop = LOOP_RE.match(expression)
+            if loop:
+                return "true"
+            name, _ = _field_name(expression)
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_.]*", name):
+                return "true"
+            if "." not in name and loop_stack:
+                name = f"{loop_stack[-1]['var']}.{name}"
+            conditions.append(f"({name}|string|trim) != \"\"")
+        return " or ".join(conditions) if conditions else "false"
+
+    def _row_visibility(self, row, loop_stack):
+        conditions = []
+        for cell in row.cells:
+            cell_conditions = []
+            for block in _iter_blocks(cell):
+                if isinstance(block, Paragraph):
+                    cell_conditions.append(
+                        self._text_visibility(_paragraph_text(block), loop_stack)
+                    )
+                else:
+                    cell_conditions.append("true")
+            conditions.extend(
+                condition for condition in cell_conditions if condition != "false"
+            )
+        return " or ".join(conditions) if conditions else "false"
+
     def _render_table(self, table, loop_stack):
         rows = []
         for row in table.rows:
+            row_conditions = []
+            row_gate = self._row_gate(row, loop_stack)
+            if row_gate:
+                row_conditions.append(row_gate)
+            visibility = self._row_visibility(row, loop_stack)
+            if visibility != "true":
+                row_conditions.append(f"({visibility})")
             cells = []
             for cell in row.cells:
                 cell_content = "".join(
@@ -597,7 +742,14 @@ class CongaParser:
                     for block in _iter_blocks(cell)
                 )
                 cells.append("<td>" + cell_content + "</td>")
-            rows.append("<tr>" + "".join(cells) + "</tr>")
+            rendered_row = "<tr>" + "".join(cells) + "</tr>"
+            if row_conditions:
+                rendered_row = (
+                    "{% if " + " and ".join(row_conditions) + " %}"
+                    + rendered_row
+                    + "{% endif %}"
+                )
+            rows.append(rendered_row)
         return '<table class="docx-table"><tbody>' + "".join(rows) + "</tbody></table>"
 
     def _render_blocks(self, blocks, loop_stack):
